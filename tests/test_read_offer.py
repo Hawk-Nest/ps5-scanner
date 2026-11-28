@@ -92,6 +92,43 @@ class ReadOfferTest(unittest.TestCase):
         self.assertEqual(ps5_scanner.read_offer(html), (None, None, "none"))
 
 
+FNAC = "https://www.fnac.pt/Consola/a1"
+AMAZON = "https://www.amazon.es/dp/X"
+
+
+class RetailerRulesTest(unittest.TestCase):
+    def test_visible_unavailable_text_beats_jsonld_instock(self):
+        html = ('<script type="application/ld+json">{"availability": "https://schema.org/InStock"}</script>'
+                '<p>Stock esgotado em fnac.pt</p>')
+        self.assertEqual(ps5_scanner.read_offer(html, FNAC), (False, None, "text"))
+
+    def test_jsonld_used_when_no_unavailable_text(self):
+        html = '<script type="application/ld+json">{"availability": "https://schema.org/InStock", "price": "549.99"}</script>'
+        self.assertEqual(ps5_scanner.read_offer(html, FNAC), (True, 549.99, "jsonld"))
+
+    def test_buy_button_used_only_as_last_resort(self):
+        self.assertEqual(ps5_scanner.read_offer("<button> Adicionar ao cesto </button>", FNAC),
+                         (True, None, "text"))
+
+    def test_captcha_page_is_unreadable(self):
+        html = '<form action="/errors/validateCaptcha"><input id="add-to-cart-button"></form>'
+        self.assertEqual(ps5_scanner.read_offer(html, AMAZON), (None, None, "blocked"))
+
+    def test_rules_do_not_leak_to_other_stores(self):
+        self.assertEqual(ps5_scanner.read_offer("<p>Stock esgotado em fnac.pt</p>", "https://example.test/p"),
+                         (None, None, "none"))
+
+    def test_unverified_retailers_are_observe_only(self):
+        self.assertFalse(ps5_scanner.alerts_enabled(FNAC))
+        self.assertTrue(ps5_scanner.alerts_enabled("https://www.worten.pt/produtos/x"))
+        self.assertTrue(ps5_scanner.alerts_enabled("https://example.test/p"))
+
+    def test_every_product_url_is_worten_or_a_listed_retailer(self):
+        for name, url in ps5_scanner.PRODUCTS.items():
+            host = ps5_scanner.urlparse(url).netloc
+            self.assertTrue(host.endswith("worten.pt") or ps5_scanner.retailer_rules(url), name)
+
+
 class NotifyTest(unittest.TestCase):
     def setUp(self):
         patcher = mock.patch.object(ps5_scanner, "NTFY_TOPIC", "topic")
@@ -143,6 +180,25 @@ class MainTest(unittest.TestCase):
             self.assertEqual(self.run_main(state_file, notify_result=True).call_count, 1)
             self.assertTrue(json.loads(state_file.read_text())["products"]["Console"])
             self.assertEqual(self.run_main(state_file, notify_result=True).call_count, 0)
+
+    def test_observe_mode_never_alerts_and_does_not_count_as_readable(self):
+        import tempfile
+        page = '<script type="application/ld+json">{"availability": "https://schema.org/InStock", "price": "499"}</script>'
+        with tempfile.TemporaryDirectory() as tmp:
+            state_file = Path(tmp) / "state.json"
+            with mock.patch.object(ps5_scanner, "STATE_FILE", state_file), \
+                 mock.patch.object(ps5_scanner, "PRODUCTS", {"Fnac": FNAC}), \
+                 mock.patch.object(ps5_scanner, "fetch", return_value=(200, page)), \
+                 mock.patch.object(ps5_scanner, "BLIND_RUNS", 99), \
+                 mock.patch.object(ps5_scanner, "notify", return_value=True) as notify, \
+                 mock.patch("time.sleep"), mock.patch.object(sys, "argv", ["ps5_scanner.py"]), \
+                 mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+                ps5_scanner.main()
+            notify.assert_not_called()
+            self.assertIn("(observe only)", out.getvalue())
+            state = json.loads(state_file.read_text())
+            self.assertNotIn("Fnac", state["products"])
+            self.assertEqual(state["blind_runs"], 1)
 
 
 if __name__ == "__main__":
