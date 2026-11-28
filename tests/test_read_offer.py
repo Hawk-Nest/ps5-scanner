@@ -81,6 +81,9 @@ class ReadOfferTest(unittest.TestCase):
         html = '<script type="application/ld+json">{"availability": "https://schema.org/OutOfStock", "price": "549"}</script>'
         self.assertEqual(ps5_scanner.read_offer(html), (False, 549.0, "jsonld"))
 
+    def test_empty_offer_list_is_out_of_stock(self):
+        self.assertEqual(ps5_scanner.read_offer(worten_page([])), (False, None, "worten"))
+
     def test_page_with_no_signal(self):
         self.assertEqual(ps5_scanner.read_offer("<html></html>"), (None, None, "none"))
 
@@ -117,6 +120,29 @@ class NotifyTest(unittest.TestCase):
         with mock.patch.object(ps5_scanner, "NTFY_TOPIC", ""), mock.patch("urllib.request.urlopen") as urlopen:
             self.assertFalse(ps5_scanner.notify("t", "m", "u"))
         urlopen.assert_not_called()
+
+
+class MainTest(unittest.TestCase):
+    def run_main(self, state_file, notify_result):
+        page = worten_page([offer("499.99", True)])
+        with mock.patch.object(ps5_scanner, "STATE_FILE", state_file), \
+             mock.patch.object(ps5_scanner, "PRODUCTS", {"Console": "https://example.test/p"}), \
+             mock.patch.object(ps5_scanner, "fetch", return_value=(200, page)), \
+             mock.patch.object(ps5_scanner, "notify", return_value=notify_result) as notify, \
+             mock.patch("time.sleep"), mock.patch.object(sys, "argv", ["ps5_scanner.py"]), \
+             mock.patch("sys.stdout", new_callable=io.StringIO):
+            ps5_scanner.main()
+        return notify
+
+    def test_failed_alert_is_retried_next_run(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            state_file = Path(tmp) / "state.json"
+            self.run_main(state_file, notify_result=False)
+            self.assertFalse(json.loads(state_file.read_text())["products"]["Console"])
+            self.assertEqual(self.run_main(state_file, notify_result=True).call_count, 1)
+            self.assertTrue(json.loads(state_file.read_text())["products"]["Console"])
+            self.assertEqual(self.run_main(state_file, notify_result=True).call_count, 0)
 
 
 if __name__ == "__main__":

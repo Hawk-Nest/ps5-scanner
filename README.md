@@ -25,5 +25,6 @@ Run locally: `NTFY_TOPIC=<topic> python3 ps5_scanner.py --test`. Tests: `python3
 ## Behaviour
 
 - With a carried `state.json` (GitHub Actions cache), alerts fire only on a change from unavailable to buyable, and one "scanner is blind" push is sent after 6 unreadable runs in a row.
-- Without it (cloud scheduled task), every run that finds a product buyable alerts again, so an in-stock product pushes once an hour until bought, and the blind warning does not fire.
+- Without it (cloud scheduled task), every run that finds a product buyable alerts again, so an in-stock product pushes once an hour until bought. The cloud task sets `BLIND_RUNS=1`, so every run with no readable page sends a "scanner is blind" push.
+- A push that fails is not recorded as sent, so the next run alerts again.
 - Stop after buying: disable the cloud scheduled task at https://claude.ai/code/routines.

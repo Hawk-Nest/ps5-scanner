@@ -135,7 +135,7 @@ def read_offer(html):
     from the product-details offer data and never fall back to JSON-LD.
     """
     offers = worten_offers(html)
-    if offers:
+    if offers is not None:   # an empty list means no offer at all: not buyable
         stocked = [o for o in offers if as_dict(o.get("stock")).get("is_in_stock") is True]
         prices = [to_price(as_dict(o.get("price")).get("final")) for o in (stocked or offers)]
         prices = [p for p in prices if p is not None]
@@ -205,11 +205,13 @@ def main():
         readable += 1
 
         buyable = in_stock and (price is None or price <= MAX_PRICE)
+        recorded = buyable
         if buyable and not products.get(name):
             price_txt = f"EUR {price:.2f}" if price is not None else "price unknown"
-            sent = notify("PS5 in stock", f"{name} at {price_txt}. Tap to open.", url)
-            print(f"{stamp} {name}: {'ALERT SENT' if sent else 'ALERT FAILED'}")
-        products[name] = buyable
+            recorded = notify("PS5 in stock", f"{name} at {price_txt}. Tap to open.", url)
+            # A failed push is not recorded, so the next run alerts again.
+            print(f"{stamp} {name}: {'ALERT SENT' if recorded else 'ALERT FAILED, retry next run'}")
+        products[name] = recorded
         time.sleep(2)  # be polite to the store
 
     # Health check: warn once if no page has been readable for BLIND_RUNS runs in a row.
@@ -217,8 +219,8 @@ def main():
         state["blind_runs"] = state.get("blind_runs", 0) + 1
         if state["blind_runs"] == BLIND_RUNS:
             notify("PS5 scanner is blind",
-                   f"No store page readable for {BLIND_RUNS} runs. Check the Actions log.",
-                   "https://github.com", priority="high", tags="warning")
+                   f"No store page readable for {BLIND_RUNS} run(s). Check the scanner run log.",
+                   "https://claude.ai/code/routines", priority="high", tags="warning")
     else:
         if state.get("blind_runs", 0) >= BLIND_RUNS:
             notify("PS5 scanner recovered", "Store pages are readable again.",
