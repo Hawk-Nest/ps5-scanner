@@ -11,11 +11,11 @@ Checks Worten PS5 product pages from GitHub Actions and pushes an ntfy alert to 
 
 - `signal=jsonld` or `signal=embedded`: the page publishes a stock flag; detection works.
 - `signal=none`: the page gives no flag; that product cannot be monitored as configured.
-- `HTTP 403`: the store blocks GitHub's cloud IPs.
+- `HTTP 403`: the store blocks GitHub's cloud IPs. Observed on the first run (2026-11-28): Worten (Cloudflare) returned 403 to the runner for all four products, while the same request from a home connection returned 200.
 
 ## Behaviour
 
-- Schedule: every 5 minutes, best effort. GitHub can delay scheduled runs; real gaps are often 5 to 15 minutes.
+- Schedule: every 15 minutes, best effort. GitHub can delay scheduled runs.
 - Alerts fire only on a change from unavailable to buyable, so one restock gives one push.
 - If no page is readable for 6 runs in a row, one "scanner is blind" push is sent.
 - Stop: disable the workflow in the Actions tab after buying.
