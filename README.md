@@ -1,22 +1,29 @@
 # ps5-scanner
 
-Checks Worten PS5 product pages from GitHub Actions and pushes an ntfy alert to the phone when one becomes buyable at or below EUR 700.
+Checks Worten PS5 product pages and pushes an ntfy alert to the phone when one becomes buyable at or below EUR 700.
 
-## Setup
+## Where it runs
 
-1. Repository secret `NTFY_TOPIC`: the ntfy topic subscribed in the phone app.
-2. Actions tab: run `ps5-scanner` manually once with "Send a test push" ticked. The phone should buzz, and the log should show one line per product.
+- **Claude cloud scheduled task (current):** hourly, the minimum interval for cloud scheduled tasks. Worten answers these runs with HTTP 200 (verified 2026-11-28).
+- **GitHub Actions (`.github/workflows/scan.yml`, disabled):** Worten (Cloudflare) returns HTTP 403 to GitHub runners for every product (observed 2026-11-28), so the workflow is kept disabled. It needs the repository secret `NTFY_TOPIC`.
+
+Run locally: `NTFY_TOPIC=<topic> python3 ps5_scanner.py --test`. Tests: `python3 -m unittest discover -s tests`.
+
+## How stock is read
+
+- Worten pages: the main product's offer in the page's Nuxt data (`__NUXT_DATA__`, query `/worten-api/products/details`), field `stock.is_in_stock` and price `price.final`. Add-on offers (controllers, games) are ignored.
+- Worten's JSON-LD is not used: it reports `InStock` even when the product cannot be bought online (observed 2026-11-28 on all four pages). The "Acompanhar disponibilidade" text is not used either: it is present on every page as a template label.
+- Other retailers: schema.org JSON-LD `availability`.
 
 ## Reading the log
 
-- `signal=jsonld` or `signal=embedded`: the page publishes a stock flag; detection works.
-- `signal=none`: the page gives no flag; that product cannot be monitored as configured.
-- `HTTP 403`: the store blocks GitHub's cloud IPs. Observed on the first run (2026-11-28): Worten (Cloudflare) returned 403 to the runner for all four products, while the same request from a home connection returned 200.
+- `signal=worten` or `signal=jsonld`: detection works; the line shows `in_stock` and `price`.
+- `signal=none`: the page gives no flag (on Worten, the offer data has moved); that product is not being monitored.
+- `HTTP 403`: the store blocks the runner's IP.
+- `ntfy push failed: HTTP 429`: ntfy rate limit; the scanner retries once after 10 s and carries on.
 
 ## Behaviour
 
-- Schedule: every 15 minutes, best effort. GitHub can delay scheduled runs.
-- Alerts fire only on a change from unavailable to buyable, so one restock gives one push.
-- If no page is readable for 6 runs in a row, one "scanner is blind" push is sent.
-- Stop: disable the workflow in the Actions tab after buying.
-- GitHub pauses scheduled workflows in public repos after 60 days without repo activity.
+- With a carried `state.json` (GitHub Actions cache), alerts fire only on a change from unavailable to buyable, and one "scanner is blind" push is sent after 6 unreadable runs in a row.
+- Without it (cloud scheduled task), every run that finds a product buyable alerts again, so an in-stock product pushes once an hour until bought, and the blind warning does not fire.
+- Stop after buying: disable the cloud scheduled task at https://claude.ai/code/routines.
