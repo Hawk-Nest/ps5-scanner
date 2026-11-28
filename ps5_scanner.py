@@ -10,7 +10,9 @@ finds a product buyable alerts again.
 import json
 import os
 import re
+import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -18,6 +20,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 NTFY_TOPIC = os.environ.get("NTFY_TOPIC", "").strip()
+ALERT_CHANNEL = os.environ.get("ALERT_CHANNEL", "ntfy").strip().lower()  # ntfy (phone) or mac
 MAX_PRICE = float(os.environ.get("MAX_PRICE", "700"))   # ignore offers above this (scalpers)
 BLIND_RUNS = int(os.environ.get("BLIND_RUNS", "6"))     # runs with no readable page before a warning
 STATE_FILE = Path(os.environ.get("STATE_FILE", "state.json"))
@@ -229,9 +232,33 @@ def read_offer(html, url=""):
     return None, None, "none"
 
 
+MAC_NOTIFICATION = ('on run argv\n'
+                    'display notification (item 2 of argv) with title (item 1 of argv) sound name "Glass"\n'
+                    'end run')
+
+
+def notify_mac(title, message, url, priority):
+    """Show a macOS notification; an urgent alert also opens the page in the default
+    browser. Text is passed as osascript arguments, never spliced into the script."""
+    try:
+        done = subprocess.run(["osascript", "-e", MAC_NOTIFICATION, title, message],
+                              capture_output=True, text=True, timeout=15)
+        if done.returncode != 0:
+            print(f"mac notification failed: {done.stderr.strip()}")
+            return False
+        if priority == "urgent":
+            subprocess.run(["open", url], capture_output=True, timeout=15)
+        return True
+    except (OSError, subprocess.SubprocessError) as exc:
+        print(f"mac notification failed: {exc}")
+        return False
+
+
 def notify(title, message, url, priority="urgent", tags="video_game"):
-    """Send one ntfy push. Returns True on success; never raises, so one failed push
-    does not stop the scan. Retries once on HTTP 429 (ntfy rate limit)."""
+    """Send one alert through ALERT_CHANNEL. Returns True on success; never raises, so
+    one failed alert does not stop the scan. ntfy retries once on HTTP 429."""
+    if ALERT_CHANNEL == "mac":
+        return notify_mac(title, message, url, priority)
     if not NTFY_TOPIC:
         print("NTFY_TOPIC is not set; skipping push", file=sys.stderr)
         return False
@@ -255,13 +282,37 @@ def notify(title, message, url, priority="urgent", tags="video_game"):
     return False
 
 
+def load_state(path):
+    """Read state; a missing or corrupt file (a run killed mid-write) starts fresh."""
+    if not path.exists():
+        return {}
+    try:
+        state = json.loads(path.read_text())
+        return state if isinstance(state, dict) else {}
+    except (OSError, ValueError) as exc:
+        print(f"state file unreadable, starting fresh: {exc}")
+        return {}
+
+
+def save_state(path, state):
+    """Write state atomically: a temp file in the same folder, then rename."""
+    fd, tmp = tempfile.mkstemp(dir=path.parent or ".", prefix=".state-", suffix=".json")
+    try:
+        with os.fdopen(fd, "w") as handle:
+            json.dump(state, handle)
+        os.replace(tmp, path)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+
+
 def main():
     if "--test" in sys.argv:
         sent = notify("PS5 scanner test", "Alerts are working.", "https://ntfy.sh",
                       priority="default", tags="white_check_mark")
-        print("test push sent" if sent else "test push FAILED")
+        print("test alert sent" if sent else "test alert FAILED")
 
-    state = json.loads(STATE_FILE.read_text()) if STATE_FILE.exists() else {}
+    state = load_state(STATE_FILE)
     products = state.setdefault("products", {})
     stamp = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime())
     readable = 0
@@ -308,7 +359,7 @@ def main():
                    "https://github.com", priority="default", tags="white_check_mark")
         state["blind_runs"] = 0
 
-    STATE_FILE.write_text(json.dumps(state))
+    save_state(STATE_FILE, state)
 
 
 if __name__ == "__main__":
