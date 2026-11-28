@@ -4,7 +4,7 @@
 #   ALERT_CHANNEL=ntfy NTFY_TOPIC=<topic> sh mac/install.sh   alerts to the phone instead
 #   INTERVAL=600 sh mac/install.sh                  change the interval (seconds, default 900)
 # Settings live in ~/.config/ps5-scanner/env (ALERT_CHANNEL, NTFY_TOPIC, MAX_PRICE,
-# BLIND_RUNS, PS5_PYTHON); only the keys passed here are changed, the rest are kept.
+# BLIND_RUNS, REALERT_HOURS, PS5_PYTHON); only the keys passed here are changed, the rest are kept.
 # Uninstall: sh mac/uninstall.sh
 set -eu
 
@@ -39,7 +39,18 @@ has_env() {
     [ -f "$ENV_FILE" ] && grep -q "^$1=" "$ENV_FILE"
 }
 
-check_value INTERVAL "$INTERVAL"
+# Validate everything before touching the running agent.
+case "$INTERVAL" in
+    "" | *[!0-9]* | 0*) echo "INTERVAL must be a positive whole number of seconds." >&2; exit 1 ;;
+esac
+if [ "$INTERVAL" -lt 60 ]; then
+    echo "INTERVAL must be at least 60 seconds." >&2
+    exit 1
+fi
+case "${ALERT_CHANNEL:-mac}" in
+    mac | ntfy) ;;
+    *) echo "ALERT_CHANNEL must be 'mac' or 'ntfy'." >&2; exit 1 ;;
+esac
 mkdir -p "$CONFIG_DIR" "$HOME/Library/LaunchAgents" "$HOME/Library/Logs"
 umask 077
 
@@ -52,6 +63,8 @@ fi
 [ -n "${PS5_PYTHON:-}" ] && set_env PS5_PYTHON "$PS5_PYTHON"
 # 24 runs of 15 minutes = 6 hours with no readable page before the "blind" warning.
 has_env BLIND_RUNS || set_env BLIND_RUNS 24
+# Repeat an alert every 6 hours while a product stays in stock, in case a banner was missed.
+has_env REALERT_HOURS || set_env REALERT_HOURS 6
 
 if grep -q '^ALERT_CHANNEL=ntfy$' "$ENV_FILE" && ! has_env NTFY_TOPIC; then
     echo "ALERT_CHANNEL=ntfy needs NTFY_TOPIC: NTFY_TOPIC=<topic> sh mac/install.sh" >&2

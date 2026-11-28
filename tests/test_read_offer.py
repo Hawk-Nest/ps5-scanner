@@ -189,6 +189,19 @@ class MacNotifyTest(unittest.TestCase):
         with mock.patch("subprocess.run", side_effect=FileNotFoundError("osascript")):
             self.assertFalse(ps5_scanner.notify("t", "m", "u"))
 
+    def test_failed_browser_open_is_logged_but_notification_counts(self):
+        results = [mock.MagicMock(returncode=0), mock.MagicMock(returncode=1, stderr="no browser")]
+        with mock.patch("subprocess.run", side_effect=results), \
+             mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+            self.assertTrue(ps5_scanner.notify("t", "m", "https://x.test"))
+        self.assertIn("could not open", out.getvalue())
+
+    def test_unknown_channel_stops_the_run(self):
+        with mock.patch.object(ps5_scanner, "ALERT_CHANNEL", "mc"), \
+             mock.patch.object(sys, "argv", ["ps5_scanner.py"]):
+            with self.assertRaises(SystemExit):
+                ps5_scanner.main()
+
 
 class StateFileTest(unittest.TestCase):
     def test_corrupt_state_starts_fresh_instead_of_crashing(self):
@@ -207,8 +220,36 @@ class StateFileTest(unittest.TestCase):
             self.assertEqual(ps5_scanner.load_state(state_file), {"products": {"A": True}})
             self.assertEqual([p.name for p in Path(tmp).iterdir()], ["state.json"])
 
+    def test_wrong_shape_state_is_repaired(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            state_file = Path(tmp) / "state.json"
+            state_file.write_text('{"products": [], "blind_runs": "x"}')
+            with mock.patch("sys.stdout", new_callable=io.StringIO):
+                self.assertEqual(ps5_scanner.load_state(state_file), {})
+
 
 class MainTest(unittest.TestCase):
+    def test_realert_after_window_while_still_in_stock(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            state_file = Path(tmp) / "state.json"
+            with mock.patch.object(ps5_scanner, "REALERT_HOURS", 6), mock.patch("time.time", return_value=100_000):
+                state_file.write_text(json.dumps({"products": {"Console": 100_000 - 3600}}))
+                self.assertEqual(self.run_main(state_file, notify_result=True).call_count, 0)
+                self.assertEqual(json.loads(state_file.read_text())["products"]["Console"], 100_000 - 3600)
+                state_file.write_text(json.dumps({"products": {"Console": 100_000 - 7 * 3600}}))
+                self.assertEqual(self.run_main(state_file, notify_result=True).call_count, 1)
+                self.assertEqual(json.loads(state_file.read_text())["products"]["Console"], 100_000)
+
+    def test_no_realert_when_window_is_off(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            state_file = Path(tmp) / "state.json"
+            state_file.write_text(json.dumps({"products": {"Console": True}}))
+            with mock.patch.object(ps5_scanner, "REALERT_HOURS", 0):
+                self.assertEqual(self.run_main(state_file, notify_result=True).call_count, 0)
+
     def run_main(self, state_file, notify_result):
         page = worten_page([offer("499.99", True)])
         with mock.patch.object(ps5_scanner, "STATE_FILE", state_file), \

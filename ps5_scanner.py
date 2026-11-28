@@ -21,6 +21,10 @@ from urllib.parse import urlparse
 
 NTFY_TOPIC = os.environ.get("NTFY_TOPIC", "").strip()
 ALERT_CHANNEL = os.environ.get("ALERT_CHANNEL", "ntfy").strip().lower()  # ntfy (phone) or mac
+ALERT_CHANNELS = ("ntfy", "mac")
+# Alert again after this many hours if a product is still in stock (0 = alert once).
+# Guards against a notification that was accepted but never seen.
+REALERT_HOURS = float(os.environ.get("REALERT_HOURS", "0"))
 MAX_PRICE = float(os.environ.get("MAX_PRICE", "700"))   # ignore offers above this (scalpers)
 BLIND_RUNS = int(os.environ.get("BLIND_RUNS", "6"))     # runs with no readable page before a warning
 STATE_FILE = Path(os.environ.get("STATE_FILE", "state.json"))
@@ -247,7 +251,9 @@ def notify_mac(title, message, url, priority):
             print(f"mac notification failed: {done.stderr.strip()}")
             return False
         if priority == "urgent":
-            subprocess.run(["open", url], capture_output=True, timeout=15)
+            opened = subprocess.run(["open", url], capture_output=True, text=True, timeout=15)
+            if opened.returncode != 0:
+                print(f"mac notification shown, but could not open {url}: {opened.stderr.strip()}")
         return True
     except (OSError, subprocess.SubprocessError) as exc:
         print(f"mac notification failed: {exc}")
@@ -283,15 +289,24 @@ def notify(title, message, url, priority="urgent", tags="video_game"):
 
 
 def load_state(path):
-    """Read state; a missing or corrupt file (a run killed mid-write) starts fresh."""
+    """Read state; a missing or corrupt file (a run killed mid-write) starts fresh, and
+    a key of the wrong type is dropped rather than crashing every later run."""
     if not path.exists():
         return {}
     try:
         state = json.loads(path.read_text())
-        return state if isinstance(state, dict) else {}
     except (OSError, ValueError) as exc:
         print(f"state file unreadable, starting fresh: {exc}")
         return {}
+    if not isinstance(state, dict):
+        print("state file is not an object, starting fresh")
+        return {}
+    expected = {"products": dict, "blind_runs": int}
+    for key, kind in expected.items():
+        if key in state and not isinstance(state[key], kind):
+            print(f"state key {key!r} has the wrong type, resetting it")
+            del state[key]
+    return state
 
 
 def save_state(path, state):
@@ -300,13 +315,27 @@ def save_state(path, state):
     try:
         with os.fdopen(fd, "w") as handle:
             json.dump(state, handle)
+            handle.flush()
+            os.fsync(handle.fileno())
         os.replace(tmp, path)
     except BaseException:
         Path(tmp).unlink(missing_ok=True)
         raise
 
 
+def alert_due(previous, now):
+    """previous is False (not alerted), True (alerted, legacy) or the epoch of the last alert."""
+    if not previous:
+        return True
+    if REALERT_HOURS <= 0:
+        return False
+    last = previous if isinstance(previous, (int, float)) and not isinstance(previous, bool) else 0
+    return now - last >= REALERT_HOURS * 3600
+
+
 def main():
+    if ALERT_CHANNEL not in ALERT_CHANNELS:
+        sys.exit(f"Unknown ALERT_CHANNEL {ALERT_CHANNEL!r}; use one of {', '.join(ALERT_CHANNELS)}.")
     if "--test" in sys.argv:
         sent = notify("PS5 scanner test", "Alerts are working.", "https://ntfy.sh",
                       priority="default", tags="white_check_mark")
@@ -337,12 +366,16 @@ def main():
         readable += 1
 
         buyable = in_stock and (price is None or price <= MAX_PRICE)
-        recorded = buyable
-        if buyable and not products.get(name):
+        previous = products.get(name, False)
+        recorded = previous if buyable else False
+        now = time.time()
+        if buyable and alert_due(previous, now):
             price_txt = f"EUR {price:.2f}" if price is not None else "price unknown"
-            recorded = notify("PS5 in stock", f"{name} at {price_txt}. Tap to open.", url)
-            # A failed push is not recorded, so the next run alerts again.
-            print(f"{stamp} {name}: {'ALERT SENT' if recorded else 'ALERT FAILED, retry next run'}")
+            hint = " Tap to open." if ALERT_CHANNEL == "ntfy" else ""
+            sent = notify("PS5 in stock", f"{name} at {price_txt}.{hint}", url)
+            # A failed alert is not recorded, so the next run alerts again.
+            recorded = now if sent else (previous or False)
+            print(f"{stamp} {name}: {'ALERT SENT' if sent else 'ALERT FAILED, retry next run'}")
         products[name] = recorded
         time.sleep(2)  # be polite to the store
 
