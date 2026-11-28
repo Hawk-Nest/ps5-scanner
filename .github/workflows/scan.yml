@@ -2,7 +2,7 @@ name: ps5-scanner
 
 on:
   schedule:
-    - cron: "*/5 * * * *"   # GitHub runs this on a best-effort basis; expect 5 to 15 min gaps
+    - cron: "*/15 * * * *"   # GitHub runs this on a best-effort basis; expect some delay
   workflow_dispatch:
     inputs:
       test_push:

@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
-"""PS5 stock scanner for GitHub Actions.
+"""PS5 stock scanner.
 
 Checks retailer product pages and pushes an ntfy alert when a product changes
-from unavailable to buyable at or below MAX_PRICE. State is kept in state.json,
-which the workflow carries between runs through the Actions cache.
+from unavailable to buyable at or below MAX_PRICE. State is kept in state.json;
+the GitHub workflow carries it between runs through the Actions cache. Without
+a carried state.json (for example a Claude cloud scheduled task), every run that
+finds a product buyable alerts again.
 """
 import json
 import os
@@ -69,47 +71,116 @@ def jsonld_nodes(html):
                 stack.extend(node.values())
 
 
+NUXT_WRAPPERS = ("Reactive", "ShallowReactive", "Ref", "ShallowRef", "EmptyRef", "EmptyShallowRef")
+WORTEN_DETAILS_QUERY = "/worten-api/products/details"
+
+
+def as_dict(value):
+    return value if isinstance(value, dict) else {}
+
+
+def nuxt_payload(html):
+    """Return the page's __NUXT_DATA__ array (Nuxt 3 devalue format), or None."""
+    match = re.search(r'<script[^>]*id="__NUXT_DATA__"[^>]*>(.*?)</script>', html, re.S)
+    if not match:
+        return None
+    try:
+        data = json.loads(match.group(1))
+    except json.JSONDecodeError:
+        return None
+    return data if isinstance(data, list) else None
+
+
+def nuxt_value(data, ref, depth=0):
+    """Resolve a devalue reference (an index into the payload array) into plain data."""
+    if depth > 40 or isinstance(ref, bool) or not isinstance(ref, int) or not 0 <= ref < len(data):
+        return None
+    node = data[ref]
+    if isinstance(node, list):
+        if len(node) == 2 and node[0] in NUXT_WRAPPERS:
+            return nuxt_value(data, node[1], depth + 1)
+        return [nuxt_value(data, item, depth + 1) for item in node]
+    if isinstance(node, dict):
+        return {key: nuxt_value(data, item, depth + 1) for key, item in node.items()}
+    return node
+
+
+def worten_offers(html):
+    """Return the main product's offers from Worten's product-details query, or None.
+
+    Add-ons (controllers, games) come from a separate recommendations module and
+    are deliberately not read here.
+    """
+    data = nuxt_payload(html)
+    if data is None:
+        return None
+    for node in data:
+        if not isinstance(node, dict) or "queryHash" not in node or "state" not in node:
+            continue
+        query = nuxt_value(data, node["queryHash"])
+        if not isinstance(query, str) or WORTEN_DETAILS_QUERY not in query:
+            continue
+        state = as_dict(nuxt_value(data, node["state"]))
+        offers = as_dict(as_dict(state.get("data")).get("offersData")).get("offers")
+        if isinstance(offers, list):
+            return [offer for offer in offers if isinstance(offer, dict)]
+    return None
+
+
 def read_offer(html):
-    """Return (in_stock, price, source). in_stock is None when the page gives no signal."""
+    """Return (in_stock, price, source). in_stock is None when the page gives no signal.
+
+    Worten's JSON-LD reports InStock even when the product cannot be bought online
+    (observed 2026-11-28 on all four tracked pages), so Worten pages are read only
+    from the product-details offer data and never fall back to JSON-LD.
+    """
+    offers = worten_offers(html)
+    if offers is not None:   # an empty list means no offer at all: not buyable
+        stocked = [o for o in offers if as_dict(o.get("stock")).get("is_in_stock") is True]
+        prices = [to_price(as_dict(o.get("price")).get("final")) for o in (stocked or offers)]
+        prices = [p for p in prices if p is not None]
+        return bool(stocked), (min(prices) if prices else None), "worten"
+    if nuxt_payload(html) is not None:
+        return None, None, "none"   # Worten page whose offer data moved: report blind, not a guess
     for node in jsonld_nodes(html):
         avail = str(node.get("availability", ""))
         if avail:
             price = to_price(node.get("price") or node.get("lowPrice"))
             return avail.endswith(IN_STOCK), price, "jsonld"
-    # Fallback: availability embedded in the page's app data rather than JSON-LD.
-    match = re.search(r'"availability"\s*:\s*"([^"]+)"', html)
-    if match:
-        price_match = re.search(r'"price"\s*:\s*"?([\d.,]+)', html)
-        price = to_price(price_match.group(1)) if price_match else None
-        return match.group(1).endswith(IN_STOCK), price, "embedded"
-    # Last resort: Worten's visible wording. The black "Acompanhar disponibilidade"
-    # button means out of stock; a red "Comprar" button means buyable. An
-    # "Adicionar" button is ignored: it belongs to add-ons such as controllers.
-    text = html.lower()
-    if "indisponível online" in text or "acompanhar disponibilidade" in text:
-        return False, None, "text"
-    if re.search(r">\s*comprar\s*<", text):
-        return True, None, "text"
     return None, None, "none"
 
 
 def notify(title, message, url, priority="urgent", tags="video_game"):
+    """Send one ntfy push. Returns True on success; never raises, so one failed push
+    does not stop the scan. Retries once on HTTP 429 (ntfy rate limit)."""
     if not NTFY_TOPIC:
         print("NTFY_TOPIC is not set; skipping push", file=sys.stderr)
-        return
-    req = urllib.request.Request(
-        f"https://ntfy.sh/{NTFY_TOPIC}",
-        data=message.encode("utf-8"),
-        headers={"Title": title, "Click": url, "Priority": priority, "Tags": tags},
-    )
-    urllib.request.urlopen(req, timeout=20)
+        return False
+    for attempt in (1, 2):
+        req = urllib.request.Request(
+            f"https://ntfy.sh/{NTFY_TOPIC}",
+            data=message.encode("utf-8"),
+            headers={"Title": title, "Click": url, "Priority": priority, "Tags": tags},
+        )
+        try:
+            urllib.request.urlopen(req, timeout=20).close()
+            return True
+        except urllib.error.HTTPError as exc:
+            print(f"ntfy push failed: HTTP {exc.code}")
+            if exc.code != 429 or attempt == 2:
+                return False
+            time.sleep(10)
+        except (urllib.error.URLError, TimeoutError) as exc:
+            print(f"ntfy push failed: {exc}")
+            return False
+    return False
 
 
 def main():
     if "--test" in sys.argv:
-        notify("PS5 scanner test", "Alerts from GitHub Actions are working.", "https://ntfy.sh",
-               priority="default", tags="white_check_mark")
-        print("test push sent")
+        sent = notify("PS5 scanner test", "Alerts are working.", "https://ntfy.sh",
+                      priority="default", tags="white_check_mark")
+        print("test push sent" if sent else "test push FAILED")
 
     state = json.loads(STATE_FILE.read_text()) if STATE_FILE.exists() else {}
     products = state.setdefault("products", {})
@@ -134,11 +205,13 @@ def main():
         readable += 1
 
         buyable = in_stock and (price is None or price <= MAX_PRICE)
+        recorded = buyable
         if buyable and not products.get(name):
             price_txt = f"EUR {price:.2f}" if price is not None else "price unknown"
-            notify("PS5 in stock", f"{name} at {price_txt}. Tap to open.", url)
-            print(f"{stamp} {name}: ALERT SENT")
-        products[name] = buyable
+            recorded = notify("PS5 in stock", f"{name} at {price_txt}. Tap to open.", url)
+            # A failed push is not recorded, so the next run alerts again.
+            print(f"{stamp} {name}: {'ALERT SENT' if recorded else 'ALERT FAILED, retry next run'}")
+        products[name] = recorded
         time.sleep(2)  # be polite to the store
 
     # Health check: warn once if no page has been readable for BLIND_RUNS runs in a row.
@@ -146,8 +219,8 @@ def main():
         state["blind_runs"] = state.get("blind_runs", 0) + 1
         if state["blind_runs"] == BLIND_RUNS:
             notify("PS5 scanner is blind",
-                   f"No store page readable for {BLIND_RUNS} runs. Check the Actions log.",
-                   "https://github.com", priority="high", tags="warning")
+                   f"No store page readable for {BLIND_RUNS} run(s). Check the scanner run log.",
+                   "https://claude.ai/code/routines", priority="high", tags="warning")
     else:
         if state.get("blind_runs", 0) >= BLIND_RUNS:
             notify("PS5 scanner recovered", "Store pages are readable again.",
